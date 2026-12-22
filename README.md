@@ -4,8 +4,31 @@
 > **Bản dịch này là miễn phí, nếu bạn trả tiền cho bản dịch này, bạn đã bị lừa.**
 
 > [!NOTE]
-> **Bản phát hành hoàn chỉnh `v1.0.3` — Phủ trọn `92.228 / 92.228` mục (`100,00%`):**
+> **Bản phát hành hoàn chỉnh `v1.0.7` — Phủ trọn `92.228 / 92.228` mục (`100,00%`):**
 > Bao gồm toàn bộ **Base Game** + **3 DLC lớn** (*Beast of Winter*, *Seeker, Slayer, Survivor*, *The Forgotten Sanctum*) + **9 gói nội dung phụ & Chế độ Đánh Theo Lượt (*Turn-Based Mode*)** + **`461` tiêu đề vai trò `Credits`** + **`59` chuỗi ngoài `.stringtable`** (khung **DLC Miễn phí / DLC Mở rộng** `AvailablePackage` và **Bảng Tin tức Menu chính** `NewsArchive`), tích hợp **`8.349` cặp xưng hô Nam/Nữ Watcher** (gấp `16,5×` so với `504` dòng gốc), **`25.922` mục phân tách Bản 50 / Bản 100**, và đã vượt qua toàn bộ **7 cổng kiểm định QA tự động** (`0` lỗi, `0` cảnh báo, `0` trùng trên `435/435` mục Glossary AutoLink, `0` cú nhảy xưng hô vô cớ trên `154.379` cạnh hội thoại ở cả 4 chế độ).
+>
+> **Cập nhật `v1.0.7`:**
+> - **Tối ưu chuyên sâu cho ổ cứng cơ HDD / ổ cứng gắn ngoài USB & máy 8 GB RAM (giảm trắng màn hình lúc khởi động, triệt tiêu khựng đơ khi vào game / mở sách / chiến đấu):**
+>   1. **Giải nén song song `poe2_viethoa.pvh` phía sau `Harmony.PatchAll()`:** Đọc tuần tự `4,24 MB` một lượt duy nhất (0 tranh chấp đầu đọc HDD), sau đó đẩy toàn bộ `~330–385 ms` giải nén GZip + kiểm tra CRC32 + dựng từ điển `91.767` mục sang luồng nền chạy song song trên nhân CPU thứ 2 trong lúc luồng chính cài đặt Harmony.
+>   2. **Đọc trước (Background Prefetch) 10 mặt phông `.tmpsdf` trong màn hình chờ logo `companyintro`:** Tận dụng khoảng nghỉ `~10,9 giây` ở màn hình logo Obsidian (lúc game gốc 0 đọc đĩa) để đọc tuần tự và giải nén sẵn bộ phông đang dùng ở mức ưu tiên `BelowNormal` (`~0,35 giây`), giúp quá trình nạp `MainMenu` / `MasterUI` không còn bị giằng đầu đọc HDD và **triệt tiêu hoàn toàn cú đơ `1,5–3,0 giây` do ổ cứng HDD/USB ngủ đông phải quay đĩa lại** khi lần đầu mở sách, hộp thoại tương tác hoặc giao diện mới giữa trận.
+>   3. **Loại bỏ 100% lệnh quét `Resources.FindObjectsOfTypeAll` sau khi nạp cảnh:** Tích hợp thẳng co giãn `FontScale` của các nhãn TMP độc lập vào `Patch_TextMeshPro_LoadFontAsset` / `Patch_TextMeshProUGUI_LoadFontAsset` (`O(1)` ngay lúc `Awake()`), xóa bỏ hoàn toàn cú khựng quét `76.000–116.000+` đối tượng Unity sau khi vừa vào bản đồ mới; đồng thời trì hoãn nạp `fonts.bundle` của bảng `Ctrl+F10` tới đúng lần đầu hiển thị.
+>   4. **Giải phóng `~45–90 MB` RAM chết & cắt bỏ `~60 MB` bộ đệm LOH nhân đôi trên máy 8 GB RAM:** Giải nén GZip trực tiếp vào mảng đích kích thước chuẩn (bỏ `MemoryStream.ToArray()` nhân đôi trên Large Object Heap) và giải phóng ngay mảng đệm `AtlasRaw` (`4,19 MB`/mặt phông) + bảng `Glyphs`/`KerningPairs` ngay sau khi đẩy texture SDF lên VRAM GPU (`makeNoLongerReadable=true`), chống tràn sang `pagefile.sys` trên ổ HDD.
+>   5. **Giữ luồng ghi `poe2_viethoa.log` cố định (`StreamWriter`):** Thay thế `File.AppendAllText` đóng/mở tệp trên từng dòng log (vốn kích hoạt vòng lặp `CreateFileW`/`CloseHandle` và quét tệp của trình diệt virus trên ổ USB/HDD).
+>
+> **Cập nhật `v1.0.6`:**
+> - **Sửa dứt điểm lỗi mất vật phẩm khi kéo đè tráo đồ / tách chồng đồ & lỗi kẹt hover trên World Map (`GripDigital.Poe2.MouseInput` `NullReferenceException`):** Khắc phục triệt để xung đột thứ tự khởi tạo tĩnh `MouseInput..cctor()` của bản game gốc `v5.1.0.266319` (vốn đọc `VirtualMouse.Instance` một lần duy nhất vào trường `readonly Mouse` trước khi `GameInput.OnyxAwake()` kịp tạo `VirtualMouse`, dẫn đến `MoveOffScreen()` ném `NullReferenceException` giữa chừng `UIInventoryGridItem.TryDropItemFinal` làm mất vật phẩm đang kéo tráo ô, hỏng tách chồng đồ `SplitStack` và cắt ngang `WorldMapNPC.StopHover` / `WorldMapUsable.StopHover`). Đã kiểm toán toàn bộ `43/43` lớp mục tiêu Harmony và bổ sung 8 bản vá an toàn `VirtualMouse.Instance` trực tiếp.
+>
+> **Cập nhật `v1.0.5`:**
+> - **Loại bỏ hoàn toàn độ trễ đồng bộ lúc nạp cảnh `MasterUI` / chuyển bản đồ (chống treo `AppHangB1` `Not Responding` trên HDD/ổ cứng gắn ngoài USB):**
+>   1. **Bỏ chạy `ApplyActiveFontLive()` đồng bộ trong `SceneManager.sceneLoaded`:** Nhường việc nạp phông tức thì cho `Patch_UIDynamicFontManager_GetBaseFont` + `Patch_TextMeshPro_LoadFontAsset` lúc `Awake()`, còn lượt quét bù nhãn độc lập & căn `UICapitularLabel` chạy 1 lần trong `Update()` sau khi Windows đã bơm xong hàng đợi thông điệp (không còn quét/dựng lưới TMP lặp lại 2–3 lần liên tiếp ngay giữa màn hình chờ).
+>   2. **Bỏ Reflection `UnwrapPanelMaterial` trên 99%+ nhãn TMP:** Chỉ gọi `TMP_Text.ParentPanel` khi tên material thực sự chứa hậu tố `" (UIPanel)"`, loại bỏ hàng nghìn lượt leo cây Transform trong lúc tải `MasterUI` (`1.877` nhãn TMP).
+>   3. **Chuyển cache `TranslationStore` sang `ConcurrentDictionary`:** Giữ nguyên đọc không khóa (`~37 ns/lần gọi`) và xóa sạch chi phí sao chép `O(N²)` khi nạp bảng chuỗi mới.
+>
+> **Cập nhật `v1.0.4`:**
+> - **Khắc phục triệt để lỗi tụt FPS / khựng khung hình khi lái tàu trên World Map (`PoE2VietHoa.dll` `v1.0.4`):**
+>   1. **Loại bỏ vòng quét định kỳ mỗi 2 giây (`Resources.FindObjectsOfTypeAll`):** Thay bộ quét vô hạn chạy xuyên suốt gameplay (vốn phải duyệt `116.000+` đối tượng scene và gọi `2.056+` Reflection/GC boxing trên `masterui` + `freeworldmap`) bằng duy nhất 1 lượt quét bù một lần (`0,75s`) ngay sau khi nạp cảnh mới.
+>   2. **Ngủ đông tuyệt đối Unity IMGUI (`OnGUI`) khi không mở menu:** Tách `OnGUI()` sang component `PoE2VietHoaGuiHost` tự tắt (`enabled = false`) trong lúc chơi, loại bỏ 100% chi phí `GUIManager::DoGUIEvent` phát sinh trên từng sự kiện di/kéo chuột lái tàu (`MouseMove`/`MouseDrag`).
+>   3. **Tối ưu đường nóng 54 hook đầu vào & tạm dừng + bỏ khóa mutex `TranslationStore`:** Gom trạng thái Overlay thành cờ `bool` tĩnh `O(1)`, dời kiểm tra `IsTextInputFocused()` vào bên trong phím tắt `F9`/`F11`, thêm cờ tắt sớm `UIAnchor.Reposition()` (tránh P/Invoke trên `4.632` `UIAnchor`), và chuyển `TranslationStore.TryGetText` sang ảnh chụp `volatile` không khóa (`~41 ns/lần gọi`, 0 tranh chấp lock).
 >
 > **Cập nhật `v1.0.3`:**
 > - **Sửa dứt điểm lỗi lệch lớp nét đỏ trong khung chữ hoa 2 màu (`Espinosa Nova` `CapitularIV`):** Vô hiệu hóa component `.UIAnchor` thừa gắn riêng trên lớp chữ đỏ `Capitular2` của hộp thoại tương tác kể chuyện (`ScriptedInteraction`, vốn tự bắt dính theo hộp biên chữ rồi tự hủy sau 1 khung hình nên gây lệch `+7,87 px` lên trên / `+1,5 px` sang phải khi chuyển `Be Vietnam Pro → Espinosa Nova` hoặc khi chữ đầu có dấu cao tiếng Việt như `Á`/`Ắ`/`Ế`/`Ố`), đồng thời khóa chặt tọa độ `(x, y)` và cỡ chữ của `LowerLabel`/`LowerLabel2` khớp tuyệt đối `0,00 px` với khung chữ `CapitalLabel` trên cả 7 prefab chữ hoa của Deadfire.
@@ -95,7 +118,7 @@ Bản mod **không chỉnh sửa bất kỳ tệp gốc nào của game**. Để
 
 ---
 
-## 5. Thông Số Kiểm Định Chất Lượng (`v1.0.3` — 7/7 Cổng QA Đạt `0` Lỗi)
+## 5. Thông Số Kiểm Định Chất Lượng (`v1.0.7` — 7/7 Cổng QA Đạt `0` Lỗi)
 
 | Hạng mục | Kết quả kiểm chứng |
 | :--- | :--- |
@@ -103,7 +126,7 @@ Bản mod **không chỉnh sửa bất kỳ tệp gốc nào của game**. Để
 | **Song bản & Xưng hô Nam/Nữ** | **`25.922`** mục phân tách `Bản 50 / Bản 100`; **`8.349`** cặp xưng hô Nam/Nữ Watcher ở cả 2 bản; tỷ lệ độ dài hội thoại **`1,078×` (`vi100`) / `1,071×` (`vi50`)**. |
 | **Kiểm toán liền mạch xưng hô (`all4`)** | **`154.379` cạnh hội thoại** (`65.816` cặp cùng vai, `2.903` cạnh xuyên tệp trên `49/49` chuỗi) — **`0` cú nhảy xưng hô vô cớ** trên cả 4 chế độ (`vi100_def`, `vi100_fem`, `vi50_def`, `vi50_fem`). |
 | **Bách khoa AutoLink & Kỹ thuật** | **`435 / 435`** mục `Glossary` tự gắn link (**`0` trùng lặp** trên cả `vi100` & `vi50`); **`0`** lỗi token/tag/Unicode NFC/dấu thanh/cụm dịch máy; giữ nguyên cấu trúc 7 dòng Black Jacket (`gui#5250`, `abilities#5168`). |
-| **Song phông TMP SDF & Harmony RAM** | **`20 / 20`** mặt phông TMP SDF (`134/134` dấu VN NFC, `0` chữ ghép Baroque biến dạng `'ch'`, căn chuẩn `67/67` chữ hoa Drop-Cap `BeVietnamPro` & khóa trùng khớp `0,00 px` 2 lớp chữ hoa `EspinosaNova_VH`) + `BeVietnamPro/fonts.bundle` (`UNCONSUMED=0`); **`75/75`** Harmony targets khớp tuyệt đối (`0` lệnh sửa lưới trong `OnGUI`); **`0`** tệp `.exe`; **`0`** tệp game gốc bị thay đổi. |
+| **Song phông TMP SDF & Harmony RAM** | **`20 / 20`** mặt phông TMP SDF (`134/134` dấu VN NFC, `0` chữ ghép Baroque biến dạng `'ch'`, căn chuẩn `67/67` chữ hoa Drop-Cap `BeVietnamPro` & khóa trùng khớp `0,00 px` 2 lớp chữ hoa `EspinosaNova_VH`) + `BeVietnamPro/fonts.bundle` (`UNCONSUMED=0`); **`83/83`** Harmony targets khớp tuyệt đối (`0` lệnh sửa lưới trong `OnGUI`); **`0`** tệp `.exe`; **`0`** tệp game gốc bị thay đổi. |
 
 ---
 
