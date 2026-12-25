@@ -1,6 +1,10 @@
 # Việt Hóa Pillars of Eternity II: Deadfire (`v5.1.0.266319`)
 
 <p align="center">
+  <img src="Hướng%20dẫn/Media/PoE2_VietHoa_Banner.png" alt="Việt Hóa Pillars of Eternity II: Deadfire (VNT93)" width="100%">
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Phi%C3%AAn%20b%E1%BA%A3n-v5.1.0.266319.3-2ea44f?style=flat-square" alt="Phiên bản: v5.1.0.266319.3">
   <img src="https://img.shields.io/badge/T%C6%B0%C6%A1ng%20th%C3%ADch-v5.1.0.266319%20%2B%203%20DLC%20%2B%20TBM-0969da?style=flat-square" alt="Tương thích: v5.1.0.266319 + 3 DLC + TBM">
   <img src="https://img.shields.io/badge/%C4%90%E1%BB%99%20ph%E1%BB%A7-100%25%20%2892.228%20m%E1%BB%A5c%29-8250df?style=flat-square" alt="Độ phủ: 100% (92.228 mục)">
@@ -84,6 +88,8 @@
 │       ├── config.ini                                 # Cấu hình chế độ, phông chữ, cỡ chữ & phím tắt
 │       └── fonts/                                     # 20 mặt phông TMP SDF (EspinosaNova_VH & BeVietnamPro)
 └── Hướng dẫn/
+    ├── Media/
+    │   └── PoE2_VietHoa_Banner.png                    # Ảnh giới thiệu tối giản (1300×372) cho GitHub
     ├── TRA_CUU_THUAT_NGU_PILLARS_OF_ETERNITY_2.xlsx   # Bảng Excel 8 tab liên kết đối chiếu EN | Bản 50 | Bản 100
     ├── THU_VIEN_THUAT_NGU.json                        # Từ điển chuẩn hóa 2.406 thuật ngữ (khóa cứng 1.213 canon PoE 1)
     ├── HUONG_DAN_DICH_THUAT.md                        # Quy chuẩn văn phong, ma trận xưng hô & token
