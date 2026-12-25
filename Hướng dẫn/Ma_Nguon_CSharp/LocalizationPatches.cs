@@ -67,6 +67,7 @@ namespace PoE2VietHoa
         // fix Deadfire's vanilla bug where Chatter passes OwnerObject.Gender (NPC gender)
         // instead of StringTableManager.PlayerGender (Watcher gender) for NPC/companion chatter.
         private static int s_ChatterCallDepth;
+        private static bool s_StmInitializedFast;
 
         // Tracks ProductConfiguration.AvailablePackage(PackageModel) construction so that
         // m_overrideTitleString / m_overrideDescriptionString always preserve vanilla English,
@@ -87,7 +88,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(string stringTableFilename, int stringID, Gender gender, ref string __result)
             {
-                if (ConfigManager.Mode == LocalizationMode.EN || !TranslationStore.IsLoaded)
+                if (ConfigManager.Mode == LocalizationMode.EN || !TranslationStore.IsLoadedFast)
                 {
                     return true;
                 }
@@ -95,9 +96,16 @@ namespace PoE2VietHoa
                 {
                     return true;
                 }
-                if (!StringTableManager.IsInitialized)
+                if (!s_StmInitializedFast)
                 {
-                    StringTableManager.InitIfPlaymode();
+                    if (!StringTableManager.IsInitialized)
+                    {
+                        StringTableManager.InitIfPlaymode();
+                    }
+                    if (StringTableManager.IsInitialized)
+                    {
+                        s_StmInitializedFast = true;
+                    }
                 }
 
                 Gender effectiveGender = gender;
@@ -115,7 +123,8 @@ namespace PoE2VietHoa
                     }
                 }
 
-                bool isFemale = (Conditionals.GetGender(effectiveGender) == Gender.Female);
+                // Conditionals.GetGender(Gender) is a verified identity no-op (ldarg.0; ret)
+                bool isFemale = (effectiveGender == Gender.Female);
                 string translated;
                 if (TranslationStore.TryGetText(stringTableFilename, stringID, isFemale, ConfigManager.Mode, out translated))
                 {

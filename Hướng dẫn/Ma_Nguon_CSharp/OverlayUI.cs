@@ -49,9 +49,33 @@ namespace PoE2VietHoa
         private static readonly FieldInfo s_PlayerIsSelectingField =
             AccessTools.Field(typeof(Player), "m_isSelecting");
 
+        // Cached GripDigital.Poe2.MouseInput private fields/methods so our null-safe VirtualMouse.Instance
+        // guards prevent MouseInput..cctor premature initialization (and vanilla LoadScene(Single) VirtualMouse
+        // destruction) from ever throwing NullReferenceException during inventory swaps, stack splits, or
+        // World Map ship/island hover exits.
+        private static readonly FieldInfo s_MouseInputWasMouseOnField =
+            AccessTools.Field(typeof(GripDigital.Poe2.MouseInput), "_wasMouseOn");
+        private static readonly FieldInfo s_MouseInputResetPosField =
+            AccessTools.Field(typeof(GripDigital.Poe2.MouseInput), "_resetPosition");
+        private static readonly MethodInfo s_MouseInputSetResetPosMethod =
+            AccessTools.Method(typeof(GripDigital.Poe2.MouseInput), "SetResetPosition", Type.EmptyTypes);
+        private static readonly MethodInfo s_MouseInputClearResetPosMethod =
+            AccessTools.Method(typeof(GripDigital.Poe2.MouseInput), "ClearResetPosition", Type.EmptyTypes);
+
+        // Pre-computed O(1) fast flags updated once per frame in RefreshFastFlags() and immediately
+        // on every modal/toast/notice transition so all 54 Harmony input/pause hooks execute a single
+        // static bool read (~0.3 ns, ZERO method calls, ZERO try/catch, ZERO UIMainMenuManager lookups
+        // during gameplay and World Map sailing!).
+        internal static bool s_IsModalOpenFast;
+        internal static bool s_BlockGameInputFast;
+        internal static bool s_BlockPointerFast;
+        internal static bool s_ShowNoticeFast;
+        internal static bool s_ShowFirstRunFast;
+        internal static bool s_ModalPausingGameFast;
+
         public static bool IsModalOpen
         {
-            get { return s_ShowPanel || ShouldShowFirstRunPicker(); }
+            get { return s_IsModalOpenFast; }
         }
 
         /// <summary>
@@ -61,53 +85,96 @@ namespace PoE2VietHoa
         /// </summary>
         public static bool ShouldBlockGameInput
         {
-            get { return IsModalOpen || s_ReleaseCooldownActive; }
+            get { return s_BlockGameInputFast; }
+        }
+
+        private static bool IsPointerOverMainMenuNoticeLive()
+        {
+            Vector3 mp = Input.mousePosition;
+            Vector2 guiPos = new Vector2(mp.x, Screen.height - mp.y);
+            return GetMainMenuNoticeRect().Contains(guiPos);
         }
 
         public static bool IsPointerOverMainMenuNotice
         {
             get
             {
-                if (ShouldBlockGameInput || !ConfigManager.ShowMenuNotice)
+                if (s_BlockGameInputFast || !s_ShowNoticeFast)
                 {
                     return false;
                 }
-                try
-                {
-                    if (!UIMainMenuManager.InMainMenu || !IsCleanMainMenu())
-                    {
-                        return false;
-                    }
-                    Vector3 mp = Input.mousePosition;
-                    Vector2 guiPos = new Vector2(mp.x, Screen.height - mp.y);
-                    return GetMainMenuNoticeRect().Contains(guiPos);
-                }
-                catch
-                {
-                    return false;
-                }
+                return IsPointerOverMainMenuNoticeLive();
             }
         }
 
         public static bool ShouldBlockPointerInput
         {
-            get { return ShouldBlockGameInput || s_NoticePressActive || IsPointerOverMainMenuNotice; }
+            get { return s_BlockPointerFast || (s_ShowNoticeFast && IsPointerOverMainMenuNoticeLive()); }
         }
 
         public static bool IsModalPausingGame()
         {
-            if (!IsModalOpen)
-            {
-                return false;
-            }
+            return s_ModalPausingGameFast;
+        }
+
+        /// <summary>
+        /// Computes all fast overlay state flags once per frame (or on state change) and toggles
+        /// PoE2VietHoaGuiHost.enabled so Unity's legacy IMGUI pipeline sleeps completely (0.000ms,
+        /// 0 MouseMove/MouseDrag events) whenever no modal, notice strip, or toast is visible.
+        /// </summary>
+        internal static void RefreshFastFlags()
+        {
+            bool inMainMenu = false;
             try
             {
-                return !UIMainMenuManager.InMainMenu && !GameState.IsLoading;
+                inMainMenu = UIMainMenuManager.InMainMenu;
             }
             catch
             {
-                return false;
+                inMainMenu = false;
             }
+
+            bool cleanMainMenu = inMainMenu && IsCleanMainMenu();
+            bool showFirstRun = !ConfigManager.FirstRunDone && !s_FirstRunDismissedThisSession && !s_ShowPanel && cleanMainMenu;
+            bool modalOpen = s_ShowPanel || showFirstRun;
+            bool blockGameInput = modalOpen || s_ReleaseCooldownActive;
+            bool showNotice = !modalOpen && ConfigManager.ShowMenuNotice && cleanMainMenu;
+
+            bool hasToast = !string.IsNullOrEmpty(s_ToastText);
+            if (hasToast && Time.unscaledTime > s_ToastExpireTime)
+            {
+                s_ToastText = null;
+                hasToast = false;
+            }
+
+            bool modalPausing = false;
+            if (modalOpen && !inMainMenu)
+            {
+                try
+                {
+                    modalPausing = !GameState.IsLoading;
+                }
+                catch
+                {
+                    modalPausing = false;
+                }
+            }
+
+            s_ShowFirstRunFast = showFirstRun;
+            s_IsModalOpenFast = modalOpen;
+            s_BlockGameInputFast = blockGameInput;
+            s_ShowNoticeFast = showNotice;
+            s_BlockPointerFast = blockGameInput || s_NoticePressActive;
+            s_ModalPausingGameFast = modalPausing;
+
+            bool needsGui = modalOpen || showNotice || hasToast;
+            if (modalOpen && ConfigManager.Mode != LocalizationMode.EN)
+            {
+                // Ensure the active pack's remaining .tmpsdf faces are pre-decoded without allocating
+                // ~45 MB of LOH staging buffers for an unselected pack on 8 GB RAM machines.
+                FontManager.StartBackgroundPrefetch(ConfigManager.Font);
+            }
+            ModRuntime.SetGuiHostEnabled(needsGui);
         }
 
         // =====================================================================
@@ -122,7 +189,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     ClearNguiHoverAndTooltips(true);
                     return false;
@@ -136,11 +203,11 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                if (ShouldBlockPointerInput)
+                if (s_BlockPointerFast || (s_ShowNoticeFast && IsPointerOverMainMenuNoticeLive()))
                 {
                     // Clearing mHover/mTooltip here also prevents UICamera.Update() from sending
                     // OnScroll or ShowTooltip(true) to a stale behind-button while hovering MainMenuNotice!
-                    ClearNguiHoverAndTooltips(ShouldBlockGameInput);
+                    ClearNguiHoverAndTooltips(s_BlockGameInputFast);
                     return false;
                 }
                 return true;
@@ -152,7 +219,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -162,7 +229,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = true;
                     return false;
@@ -176,7 +243,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = true;
                     return false;
@@ -190,7 +257,7 @@ namespace PoE2VietHoa
         {
             private static void Postfix()
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     ClearResidualGameInput();
                 }
@@ -203,7 +270,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -217,7 +284,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -232,7 +299,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     ClearGameInputStatics();
                     GameInput.HandleAllClicks();
@@ -248,7 +315,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -262,7 +329,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -276,7 +343,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -290,7 +357,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -304,7 +371,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -318,7 +385,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -332,7 +399,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -346,7 +413,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -360,7 +427,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -374,7 +441,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -388,7 +455,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -402,7 +469,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -416,7 +483,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -430,7 +497,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -444,7 +511,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -458,7 +525,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -472,7 +539,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -486,7 +553,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -500,7 +567,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -514,7 +581,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -528,7 +595,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -542,7 +609,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -556,7 +623,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref Vector3 __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = Vector3.zero;
                     return false;
@@ -570,7 +637,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref int __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = -1;
                     return false;
@@ -584,7 +651,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref int __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = -1;
                     return false;
@@ -598,7 +665,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref int __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = -1;
                     return false;
@@ -612,7 +679,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -626,7 +693,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
@@ -635,18 +702,214 @@ namespace PoE2VietHoa
             }
         }
 
-        // 5. GripDigital.Poe2.MouseInput (blocks virtual-mouse & gamepad-mouse pass-throughs)
+        // 5. GripDigital.Poe2.MouseInput & VirtualMouse (blocks virtual-mouse pass-throughs when modal is open
+        // AND neutralizes the premature MouseInput..cctor / destroyed-VirtualMouse NullReferenceException bug
+        // across MoveOffScreen, MoveOverWorldObject, SetPosition, Center, ResetPosition, HandleCursorVisibility,
+        // and UpdateCursorPosition so inventory item swaps, stack splits, and WorldMap hover exits never throw!)
         [HarmonyPatch(typeof(GripDigital.Poe2.MouseInput), "get_InputAllowed", new Type[0])]
         private static class Patch_MouseInput_get_InputAllowed
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = false;
                     return false;
                 }
                 return true;
+            }
+        }
+
+        [HarmonyPatch(typeof(GripDigital.VirtualMouse.VirtualMouse), "Create", new Type[0])]
+        private static class Patch_VirtualMouse_Create
+        {
+            private static void Postfix()
+            {
+                GripDigital.VirtualMouse.VirtualMouse vm = GripDigital.VirtualMouse.VirtualMouse.Instance;
+                if (vm != null && !GripDigital.Poe2.MouseInput.VirtualMouseOn)
+                {
+                    vm.Hide();
+                    vm.SetPosition(9999f, 9999f);
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(GripDigital.Poe2.MouseInput), "MoveOffScreen", new Type[0])]
+        private static class Patch_MouseInput_MoveOffScreen
+        {
+            private static bool Prefix()
+            {
+                GripDigital.VirtualMouse.VirtualMouse vm = GripDigital.VirtualMouse.VirtualMouse.Instance;
+                if (vm != null)
+                {
+                    vm.SetPosition(9999f, 9999f);
+                }
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(GripDigital.Poe2.MouseInput), "SetPosition", new Type[] { typeof(Vector3) })]
+        private static class Patch_MouseInput_SetPosition
+        {
+            private static bool Prefix(Vector3 screenPos)
+            {
+                GripDigital.VirtualMouse.VirtualMouse vm = GripDigital.VirtualMouse.VirtualMouse.Instance;
+                if (vm != null)
+                {
+                    vm.SetPosition(screenPos);
+                }
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(GripDigital.Poe2.MouseInput), "Center", new Type[0])]
+        private static class Patch_MouseInput_Center
+        {
+            private static bool Prefix()
+            {
+                GripDigital.VirtualMouse.VirtualMouse vm = GripDigital.VirtualMouse.VirtualMouse.Instance;
+                if (vm != null)
+                {
+                    vm.CenterCursor();
+                }
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(GripDigital.Poe2.MouseInput), "MoveOverWorldObject", new Type[] { typeof(Camera), typeof(MonoBehaviour) })]
+        private static class Patch_MouseInput_MoveOverWorldObject
+        {
+            private static bool Prefix(Camera camera, MonoBehaviour targetObject)
+            {
+                GripDigital.VirtualMouse.VirtualMouse vm = GripDigital.VirtualMouse.VirtualMouse.Instance;
+                if (vm == null || camera == null || targetObject == null)
+                {
+                    return false;
+                }
+                Vector3 pos;
+                Usable usable = targetObject as Usable;
+                if (usable != null)
+                {
+                    if (usable.HasIcon && usable.ActiveIcon != null)
+                    {
+                        pos = usable.ActiveIcon.GetScreenPosition();
+                    }
+                    else
+                    {
+                        pos = camera.WorldToScreenPoint(usable.GetIconWorldPosition());
+                    }
+                }
+                else
+                {
+                    pos = camera.WorldToScreenPoint(targetObject.transform.position);
+                }
+                vm.SetPosition(pos);
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(GripDigital.Poe2.MouseInput), "ResetPosition", new Type[0])]
+        private static class Patch_MouseInput_ResetPosition
+        {
+            private static bool Prefix()
+            {
+                if (s_MouseInputResetPosField != null)
+                {
+                    object boxed = s_MouseInputResetPosField.GetValue(null);
+                    if (boxed is Vector3)
+                    {
+                        GripDigital.VirtualMouse.VirtualMouse vm = GripDigital.VirtualMouse.VirtualMouse.Instance;
+                        if (vm != null)
+                        {
+                            vm.SetPosition((Vector3)boxed);
+                        }
+                        if (s_MouseInputClearResetPosMethod != null)
+                        {
+                            s_MouseInputClearResetPosMethod.Invoke(null, null);
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(GripDigital.Poe2.MouseInput), "HandleCursorVisibility", new Type[] { typeof(bool) })]
+        private static class Patch_MouseInput_HandleCursorVisibility
+        {
+            private static bool Prefix(bool canShowCursor)
+            {
+                GripDigital.VirtualMouse.VirtualMouse vm = GripDigital.VirtualMouse.VirtualMouse.Instance;
+                bool virtualOn = GripDigital.Poe2.MouseInput.VirtualMouseOn;
+                bool wasMouseOn = false;
+                if (s_MouseInputWasMouseOnField != null)
+                {
+                    object val = s_MouseInputWasMouseOnField.GetValue(null);
+                    if (val is bool)
+                    {
+                        wasMouseOn = (bool)val;
+                    }
+                }
+
+                if (vm != null)
+                {
+                    if (vm.IsVisible)
+                    {
+                        if (!canShowCursor)
+                        {
+                            if (virtualOn && s_MouseInputSetResetPosMethod != null)
+                            {
+                                s_MouseInputSetResetPosMethod.Invoke(null, null);
+                            }
+                            vm.Hide();
+                            vm.SetPosition(9999f, 9999f);
+                        }
+                        else if (!wasMouseOn && virtualOn)
+                        {
+                            vm.CenterCursor();
+                        }
+                    }
+                    else if (canShowCursor)
+                    {
+                        if (virtualOn)
+                        {
+                            if (wasMouseOn)
+                            {
+                                if (s_MouseInputResetPosField != null)
+                                {
+                                    object boxed = s_MouseInputResetPosField.GetValue(null);
+                                    if (boxed is Vector3)
+                                    {
+                                        vm.SetPosition((Vector3)boxed);
+                                        if (s_MouseInputClearResetPosMethod != null)
+                                        {
+                                            s_MouseInputClearResetPosMethod.Invoke(null, null);
+                                        }
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                vm.CenterCursor();
+                            }
+                        }
+                        vm.Show();
+                    }
+                }
+
+                if (s_MouseInputWasMouseOnField != null)
+                {
+                    s_MouseInputWasMouseOnField.SetValue(null, virtualOn && canShowCursor);
+                }
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(GripDigital.Poe2.MouseInput), "UpdateCursorPosition", new Type[0])]
+        private static class Patch_MouseInput_UpdateCursorPosition
+        {
+            private static bool Prefix()
+            {
+                return GripDigital.VirtualMouse.VirtualMouse.Instance != null;
             }
         }
 
@@ -656,7 +919,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -666,7 +929,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref bool __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = true;
                     return false;
@@ -680,7 +943,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -689,7 +952,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -698,7 +961,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -707,7 +970,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -716,7 +979,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(ref GameCursor.CursorType __result)
             {
-                if (ShouldBlockGameInput)
+                if (s_BlockGameInputFast)
                 {
                     __result = GameCursor.CursorType.Normal;
                     return false;
@@ -731,7 +994,7 @@ namespace PoE2VietHoa
         {
             private static void Postfix(TimeController __instance)
             {
-                if (IsModalPausingGame() && __instance != null && !__instance.ProhibitPause)
+                if (s_ModalPausingGameFast && __instance != null && !__instance.ProhibitPause)
                 {
                     Time.timeScale = 0f;
                 }
@@ -743,7 +1006,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                if (IsModalPausingGame() && Time.timeScale == 0f)
+                if (s_ModalPausingGameFast && Time.timeScale == 0f)
                 {
                     return false;
                 }
@@ -757,7 +1020,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -766,7 +1029,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -776,7 +1039,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 #pragma warning restore 0618
@@ -786,7 +1049,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -795,7 +1058,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockPointerInput;
+                return !(s_BlockPointerFast || (s_ShowNoticeFast && IsPointerOverMainMenuNoticeLive()));
             }
         }
 
@@ -804,7 +1067,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -813,7 +1076,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -822,7 +1085,7 @@ namespace PoE2VietHoa
         {
             private static bool Prefix()
             {
-                return !ShouldBlockGameInput;
+                return !s_BlockGameInputFast;
             }
         }
 
@@ -843,6 +1106,7 @@ namespace PoE2VietHoa
 
         // Pending actions queued from OnGUI() and executed strictly inside Update()
         private static bool s_PendingSyncPause;
+        private static bool s_HasPendingHeavyAction;
         private static bool s_PendingFirstRunApply;
         private static LocalizationMode s_PendingFirstRunMode = LocalizationMode.VI100;
         private static string s_PendingFirstRunFont = ConfigManager.DefaultFontId;
@@ -888,12 +1152,15 @@ namespace PoE2VietHoa
         {
             s_ToastText = message;
             s_ToastExpireTime = Time.unscaledTime + 2.8f;
+            ModRuntime.SetGuiHostEnabled(true);
         }
 
         private static void ArmReleaseCooldown()
         {
             s_ReleaseCooldownActive = true;
             s_ReleaseCooldownFrames = 2;
+            s_BlockGameInputFast = true;
+            s_BlockPointerFast = true;
         }
 
         private static void TickReleaseCooldown()
@@ -902,13 +1169,14 @@ namespace PoE2VietHoa
                 !Input.GetMouseButton(0) && !Input.GetMouseButton(1) && !Input.GetMouseButton(2))
             {
                 s_NoticePressActive = false;
-                if (!IsModalOpen && !s_ReleaseCooldownActive)
+                if (!s_IsModalOpenFast && !s_ReleaseCooldownActive)
                 {
                     ArmReleaseCooldown();
                 }
+                RefreshFastFlags();
             }
 
-            bool modalNow = IsModalOpen;
+            bool modalNow = s_IsModalOpenFast;
             if (s_WasModalOpen && !modalNow && !s_ReleaseCooldownActive)
             {
                 ArmReleaseCooldown();
@@ -940,6 +1208,7 @@ namespace PoE2VietHoa
             }
 
             s_ReleaseCooldownActive = false;
+            RefreshFastFlags();
         }
 
         private static void ClearGameInputStatics()
@@ -1107,14 +1376,22 @@ namespace PoE2VietHoa
 
         private static void OpenControlPanelFromGui()
         {
+            // Pure static field writes only (100% render-safe inside OnGUI!)
             s_ShowPanel = true;
+            s_ShowNoticeFast = false;
+            s_IsModalOpenFast = true;
             s_ReleaseCooldownActive = false;
+            s_BlockGameInputFast = true;
+            s_BlockPointerFast = true;
             s_PendingSyncPause = true;
         }
 
         private static void CloseControlPanelFromGui()
         {
+            // Pure static field writes only (100% render-safe inside OnGUI!)
             s_ShowPanel = false;
+            s_IsModalOpenFast = false;
+            s_ModalPausingGameFast = false;
             ArmReleaseCooldown();
             s_PendingSyncPause = true;
         }
@@ -1123,6 +1400,7 @@ namespace PoE2VietHoa
         {
             s_ShowPanel = true;
             s_ReleaseCooldownActive = false;
+            RefreshFastFlags();
             ClearResidualGameInput();
             SyncTimeScaleSafe();
         }
@@ -1131,6 +1409,7 @@ namespace PoE2VietHoa
         {
             s_ShowPanel = false;
             ArmReleaseCooldown();
+            RefreshFastFlags();
             ClearResidualGameInput();
             SyncTimeScaleSafe();
         }
@@ -1141,14 +1420,25 @@ namespace PoE2VietHoa
         /// </summary>
         public static void ProcessPendingActions()
         {
+            if (!s_PendingSyncPause && !s_HasPendingHeavyAction)
+            {
+                return;
+            }
+
             if (s_PendingSyncPause)
             {
                 s_PendingSyncPause = false;
-                if (ShouldBlockGameInput)
+                RefreshFastFlags();
+                if (s_BlockGameInputFast)
                 {
                     ClearResidualGameInput();
                 }
                 SyncTimeScaleSafe();
+            }
+
+            if (!s_HasPendingHeavyAction)
+            {
+                return;
             }
 
             // Defer heavy scene/mesh/font/localization sweeps while a scene transition is actively loading.
@@ -1156,6 +1446,8 @@ namespace PoE2VietHoa
             {
                 return;
             }
+
+            s_HasPendingHeavyAction = false;
 
             if (s_PendingFirstRunApply)
             {
@@ -1230,6 +1522,8 @@ namespace PoE2VietHoa
                 ConfigManager.Save();
                 ShowToast("Đã lưu cấu hình vào PoE2VietHoa/config.ini");
             }
+
+            RefreshFastFlags();
         }
 
         private static bool IsTextInputFocused()
@@ -1288,36 +1582,38 @@ namespace PoE2VietHoa
                 return;
             }
 
-            if (Input.GetKeyDown(KeyCode.Escape))
+            if (s_IsModalOpenFast && Input.GetKeyDown(KeyCode.Escape))
             {
                 if (s_ShowPanel)
                 {
                     CloseControlPanelFromUpdate();
                     return;
                 }
-                if (ShouldShowFirstRunPicker())
+                if (s_ShowFirstRunFast)
                 {
                     s_FirstRunDismissedThisSession = true;
                     ArmReleaseCooldown();
+                    RefreshFastFlags();
                     ClearResidualGameInput();
                     SyncTimeScaleSafe();
                     return;
                 }
             }
 
-            if (ShouldBlockGameInput)
+            if (s_BlockGameInputFast)
             {
                 ClearResidualGameInput();
                 return;
             }
 
-            if (IsTextInputFocused())
-            {
-                return;
-            }
-
+            // Check hotkey trigger FIRST so EventSystem.current + GetComponent<TMP_InputField>()
+            // NEVER runs during normal gameplay or World Map sailing!
             if (ConfigManager.QuickToggleChord.IsTriggered())
             {
+                if (IsTextInputFocused())
+                {
+                    return;
+                }
                 LocalizationMode next = (ConfigManager.Mode == LocalizationMode.EN)
                     ? ConfigManager.LastVietnameseMode
                     : LocalizationMode.EN;
@@ -1326,6 +1622,7 @@ namespace PoE2VietHoa
                     s_PendingMode = next;
                     s_PendingModeSaveConfig = true;
                     s_HasPendingModeChange = true;
+                    s_HasPendingHeavyAction = true;
                 }
                 else
                 {
@@ -1336,9 +1633,14 @@ namespace PoE2VietHoa
 
             if (ConfigManager.ReloadChord.IsTriggered())
             {
+                if (IsTextInputFocused())
+                {
+                    return;
+                }
                 if (ModRuntime.IsGameLoadingSafe())
                 {
                     s_PendingHotReload = true;
+                    s_HasPendingHeavyAction = true;
                 }
                 else
                 {
@@ -1432,7 +1734,7 @@ namespace PoE2VietHoa
             GUI.depth = -1000;
             EnsureStyles();
 
-            if (ShouldShowFirstRunPicker())
+            if (s_ShowFirstRunFast)
             {
                 DrawFirstRunPicker();
             }
@@ -1440,7 +1742,7 @@ namespace PoE2VietHoa
             {
                 DrawControlPanel();
             }
-            else if (ConfigManager.ShowMenuNotice && IsCleanMainMenu())
+            else if (s_ShowNoticeFast)
             {
                 DrawMainMenuNotice();
             }
@@ -1469,6 +1771,7 @@ namespace PoE2VietHoa
                 if (ev.type == EventType.MouseDown && rect.Contains(ev.mousePosition))
                 {
                     s_NoticePressActive = true;
+                    s_BlockPointerFast = true;
                 }
                 else if (ev.type == EventType.MouseUp && s_NoticePressActive)
                 {
@@ -1591,7 +1894,11 @@ namespace PoE2VietHoa
                 s_PendingFirstRunMode = s_FirstRunSelectedMode;
                 s_PendingFirstRunFont = s_FirstRunSelectedFont;
                 s_PendingFirstRunApply = true;
+                s_HasPendingHeavyAction = true;
                 s_FirstRunDismissedThisSession = true;
+                s_ShowFirstRunFast = false;
+                s_IsModalOpenFast = false;
+                s_ModalPausingGameFast = false;
                 ArmReleaseCooldown();
                 s_PendingSyncPause = true;
             }
@@ -1637,18 +1944,21 @@ namespace PoE2VietHoa
                 s_PendingMode = LocalizationMode.VI100;
                 s_PendingModeSaveConfig = false;
                 s_HasPendingModeChange = true;
+                s_HasPendingHeavyAction = true;
             }
             if (DrawSelectableButton(new Rect(win.x + pad + modeBtnW + 8f, y, modeBtnW, 34f), "TIẾNG VIỆT 50", shownMode == LocalizationMode.VI50))
             {
                 s_PendingMode = LocalizationMode.VI50;
                 s_PendingModeSaveConfig = false;
                 s_HasPendingModeChange = true;
+                s_HasPendingHeavyAction = true;
             }
             if (DrawSelectableButton(new Rect(win.x + pad + (modeBtnW + 8f) * 2f, y, modeBtnW, 34f), "ENGLISH (Gốc)", shownMode == LocalizationMode.EN))
             {
                 s_PendingMode = LocalizationMode.EN;
                 s_PendingModeSaveConfig = false;
                 s_HasPendingModeChange = true;
+                s_HasPendingHeavyAction = true;
             }
             y += 46f;
 
@@ -1668,6 +1978,7 @@ namespace PoE2VietHoa
                 if (DrawSelectableButton(new Rect(win.x + pad + i * (fontBtnW + 8f), y, fontBtnW, 36f), p.DisplayName, isSel))
                 {
                     s_PendingFontId = p.Id;
+                    s_HasPendingHeavyAction = true;
                     s_PendingScaleValue = -1f;
                     s_PendingScaleChangeTime = -1f;
                     s_PendingScaleResetFontId = null;
@@ -1699,6 +2010,7 @@ namespace PoE2VietHoa
                 s_PendingScaleValue = -1f;
                 s_PendingScaleChangeTime = -1f;
                 s_PendingScaleResetFontId = activeId;
+                s_HasPendingHeavyAction = true;
             }
             y += 28f;
 
@@ -1743,10 +2055,12 @@ namespace PoE2VietHoa
             if (GUI.Button(new Rect(win.x + pad, btnY, btnW, 34f), "Tải lại bản dịch (F11)", s_ButtonStyle))
             {
                 s_PendingHotReload = true;
+                s_HasPendingHeavyAction = true;
             }
             if (GUI.Button(new Rect(win.x + pad + btnW + 8f, btnY, btnW, 34f), "Lưu cấu hình", s_SelectedButtonStyle))
             {
                 s_PendingSaveConfig = true;
+                s_HasPendingHeavyAction = true;
             }
             if (GUI.Button(new Rect(win.x + pad + (btnW + 8f) * 2f, btnY, btnW, 34f), "Đóng (ESC)", s_ButtonStyle))
             {

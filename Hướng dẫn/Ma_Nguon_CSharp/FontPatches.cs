@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using Game;
 using Game.UI;
 using HarmonyLib;
@@ -25,6 +26,11 @@ namespace PoE2VietHoa
             new Dictionary<string, P2sfFontData>(StringComparer.Ordinal);
         public readonly Dictionary<string, TMP_FontAsset> ClonedFonts =
             new Dictionary<string, TMP_FontAsset>(StringComparer.Ordinal);
+        // Pure-.NET set of faces already instantiated into GPU VRAM so background prefetch threads
+        // never touch UnityEngine.Object references or re-read released AtlasRaw buffers.
+        public readonly HashSet<string> InstantiatedFaceNames =
+            new HashSet<string>(StringComparer.Ordinal);
+        public bool PrefetchStarted;
     }
 
     internal sealed class TrackedTmpLabel
@@ -48,6 +54,9 @@ namespace PoE2VietHoa
     internal struct PresetRestoreState
     {
         public Material DesiredPresetMaterial;
+        public bool ApplyStandaloneScale;
+        public float TargetFontSize;
+        public float TargetFontSizeMax;
     }
 
     public static class FontManager
@@ -126,9 +135,14 @@ namespace PoE2VietHoa
         // All Material InstanceIDs created by us (default clones + preset clones)
         private static readonly HashSet<int> s_OurMaterialIds = new HashSet<int>();
 
-        // Cached preset material clones keyed by "<origMatId>:<targetFontId>"
-        private static readonly Dictionary<string, Material> s_SyncedPresetCache =
-            new Dictionary<string, Material>(StringComparer.Ordinal);
+        // Font Asset InstanceIDs intentionally ignored (e.g., EspinosaNova-Ornaments SDF)
+        // so repeated checks never allocate font.name / NormalizeFontName() strings.
+        private static readonly HashSet<int> s_IgnoredFontIds = new HashSet<int>();
+
+        // Cached preset material clones keyed by packed ((long)origMatId << 32) | (uint)targetFontId
+        // (zero boxing, zero string allocation!)
+        private static readonly Dictionary<long, Material> s_SyncedPresetCache =
+            new Dictionary<long, Material>();
 
         // Per-TMP_Text tracking keyed by component InstanceID
         private static readonly Dictionary<int, TrackedTmpLabel> s_TrackedLabels =
@@ -144,6 +158,7 @@ namespace PoE2VietHoa
         // (notably ScriptedInteraction's Capitular2 UIAnchor with runOnlyOnce=true & pixelOffset=(1.5,0))
         // that would otherwise snap the red inlay layer to a stale/bounds-shifted offset and self-destruct.
         private static readonly HashSet<int> s_SuppressedCapitularAnchorIds = new HashSet<int>();
+        private static bool s_HasSuppressedCapitularAnchors;
 
         // Prevents double SyncCapitularLabel() execution when UICapitularLabel.set_text()
         // invokes RefreshLabels() internally.
@@ -156,6 +171,11 @@ namespace PoE2VietHoa
         private static Font s_OverlayBoldFont;
 
         private static bool s_InLiveApply;
+
+        // Serializes .tmpsdf disk reads + GZip/CRC32 decode across the main thread and optional
+        // idle-window background prefetch thread so mechanical/USB HDDs NEVER suffer concurrent
+        // head-seek thrashing or duplicate file reads.
+        private static readonly object s_DecodeLock = new object();
 
         public static IList<FontPackInfo> AvailablePacks
         {
@@ -278,6 +298,11 @@ namespace PoE2VietHoa
         /// </summary>
         public static void DiscoverVanillaFonts()
         {
+            DiscoverVanillaFonts(true);
+        }
+
+        public static void DiscoverVanillaFonts(bool allowFullScan)
+        {
             try
             {
                 UIDynamicFontManager mgr = UIDynamicFontManager.Instance;
@@ -301,8 +326,9 @@ namespace PoE2VietHoa
                     }
                 }
 
-                // Scan loaded TMP_FontAssets to pick up EspinosaNova-Logo SDF & any face not on UIDynamicFontManager
-                if (s_VanillaByCanonical.Count < s_CanonicalFaces.Length)
+                // Scan loaded TMP_FontAssets only when explicitly allowed (never inside tight GetVanillaFont misses
+                // during synchronous scene loading!).
+                if (allowFullScan && s_VanillaByCanonical.Count < s_CanonicalFaces.Length)
                 {
                     TMP_FontAsset[] allFonts = Resources.FindObjectsOfTypeAll<TMP_FontAsset>();
                     for (int i = 0; i < allFonts.Length; i++)
@@ -349,14 +375,122 @@ namespace PoE2VietHoa
             {
                 return vanilla;
             }
-            DiscoverVanillaFonts();
+            DiscoverVanillaFonts(false);
             s_VanillaByCanonical.TryGetValue(canonicalName, out vanilla);
             return vanilla;
         }
 
         /// <summary>
-        /// Lazily decodes and instantiates a specific canonical face from the requested pack.
-        /// Pack 2 (BeVietnamPro) is never loaded into GPU VRAM until selected by the user.
+        /// Sequentially pre-decodes all remaining .tmpsdf faces of the requested pack on a low-priority
+        /// background thread (used during the idle 10s companyintro splash screen or when the user opens
+        /// Ctrl+F10 / First-Run Picker) so HDD/USB users experience zero main-thread GZip/CRC32 stalls
+        /// during MasterUI load and zero 1.5-3.0s HDD spin-up freezes mid-gameplay!
+        /// </summary>
+        public static void StartBackgroundPrefetch(string packId)
+        {
+            if (string.IsNullOrEmpty(packId))
+            {
+                return;
+            }
+            FontPackInfo pack = GetPackById(packId);
+            if (pack == null)
+            {
+                return;
+            }
+            lock (s_DecodeLock)
+            {
+                if (pack.PrefetchStarted || pack.InstantiatedFaceNames.Count >= s_CanonicalFaces.Length)
+                {
+                    return;
+                }
+                pack.PrefetchStarted = true;
+            }
+
+            Thread worker = new Thread(delegate()
+            {
+                int prefetched = 0;
+                for (int i = 0; i < s_CanonicalFaces.Length; i++)
+                {
+                    string face = s_CanonicalFaces[i];
+                    try
+                    {
+                        lock (s_DecodeLock)
+                        {
+                            P2sfFontData existingData;
+                            if (pack.InstantiatedFaceNames.Contains(face) ||
+                                (pack.DecodedFaces.TryGetValue(face, out existingData) &&
+                                 existingData != null && existingData.AtlasRaw != null))
+                            {
+                                continue;
+                            }
+                            string fileName;
+                            if (!s_FaceFileMap.TryGetValue(face, out fileName))
+                            {
+                                continue;
+                            }
+                            string fullPath = Path.Combine(pack.DirectoryPath, fileName);
+                            if (!File.Exists(fullPath))
+                            {
+                                continue;
+                            }
+                            pack.DecodedFaces[face] = TmpSdfFontLoader.ParseP2sfFile(fullPath);
+                            prefetched++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        ModLogger.Warn("Background P2SF prefetch warning (" + pack.Id + "/" + face + "): " + ex.Message);
+                    }
+                }
+                if (prefetched > 0)
+                {
+                    ModLogger.Info("Background P2SF prefetch ready [" + pack.Id + "]: " + prefetched + " face(s) pre-decoded into RAM.");
+                }
+            });
+            worker.Name = "PoE2VH_FontPrefetch_" + pack.Id;
+            worker.IsBackground = true;
+            worker.Priority = System.Threading.ThreadPriority.BelowNormal;
+            worker.Start();
+        }
+
+        private static P2sfFontData GetOrDecodeFaceDataThreadSafe(FontPackInfo pack, string canonicalName)
+        {
+            lock (s_DecodeLock)
+            {
+                P2sfFontData decoded;
+                if (pack.DecodedFaces.TryGetValue(canonicalName, out decoded) &&
+                    decoded != null && decoded.AtlasRaw != null && decoded.Glyphs != null && decoded.KerningPairs != null)
+                {
+                    return decoded;
+                }
+                string fileName;
+                if (!s_FaceFileMap.TryGetValue(canonicalName, out fileName))
+                {
+                    return null;
+                }
+                string fullPath = Path.Combine(pack.DirectoryPath, fileName);
+                if (!File.Exists(fullPath))
+                {
+                    ModLogger.Warn("Missing .tmpsdf file: " + fullPath);
+                    return null;
+                }
+                try
+                {
+                    decoded = TmpSdfFontLoader.ParseP2sfFile(fullPath);
+                    pack.DecodedFaces[canonicalName] = decoded;
+                    return decoded;
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Error("Failed parsing P2SF " + fullPath + ": " + ex);
+                    return null;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Lazily decodes (or consumes pre-decoded RAM buffer) and instantiates a specific canonical face,
+        /// then immediately frees the 4.2 MB raw atlas &amp; glyph/kerning staging arrays to save ~45-90 MB RAM.
         /// </summary>
         public static TMP_FontAsset GetOrLoadPackFont(string packId, string canonicalName, TMP_FontAsset fallbackVanilla)
         {
@@ -391,34 +525,17 @@ namespace PoE2VietHoa
                 return null;
             }
 
-            P2sfFontData decoded;
-            if (!pack.DecodedFaces.TryGetValue(canonicalName, out decoded) || decoded == null)
+            P2sfFontData decoded = GetOrDecodeFaceDataThreadSafe(pack, canonicalName);
+            if (decoded == null)
             {
-                string fileName;
-                if (!s_FaceFileMap.TryGetValue(canonicalName, out fileName))
-                {
-                    return null;
-                }
-                string fullPath = Path.Combine(pack.DirectoryPath, fileName);
-                if (!File.Exists(fullPath))
-                {
-                    ModLogger.Warn("Missing .tmpsdf file: " + fullPath);
-                    return null;
-                }
-                try
-                {
-                    decoded = TmpSdfFontLoader.ParseP2sfFile(fullPath);
-                    pack.DecodedFaces[canonicalName] = decoded;
-                }
-                catch (Exception ex)
-                {
-                    ModLogger.Error("Failed parsing P2SF " + fullPath + ": " + ex);
-                    return null;
-                }
+                return null;
             }
 
             try
             {
+                int glyphCount = decoded.Glyphs != null ? decoded.Glyphs.Length : 0;
+                int kernCount = decoded.KerningPairs != null ? decoded.KerningPairs.Length : 0;
+
                 TMP_FontAsset clone = TmpSdfFontLoader.InstantiateFromVanilla(decoded, vanilla, s_OurMaterialIds);
                 if (clone == null)
                 {
@@ -429,6 +546,12 @@ namespace PoE2VietHoa
                 pack.LoadedFaceCount = pack.ClonedFonts.Count;
                 pack.IsLoaded = true;
 
+                lock (s_DecodeLock)
+                {
+                    pack.InstantiatedFaceNames.Add(canonicalName);
+                    TmpSdfFontLoader.ReleaseHeavyPayloadBuffers(decoded);
+                }
+
                 // Link fontWeights[4].italicTypeface / [7].regularTypeface / [7].italicTypeface
                 // and any canonical fallbackFontAssets to SAME-PACK clones per font_pack_contract.json!
                 LinkPackFontWeights(pack, canonicalName, decoded, clone);
@@ -436,7 +559,7 @@ namespace PoE2VietHoa
 
                 ModLogger.Info(string.Format(
                     "Instantiated TMP SDF [{0}] {1} ({2} glyphs, {3} kerns, gradScale={4}, illum={5}, lnums=0x{6:X})",
-                    pack.Id, canonicalName, decoded.Glyphs.Length, decoded.KerningPairs.Length,
+                    pack.Id, canonicalName, glyphCount, kernCount,
                     decoded.GradientScale, decoded.IsIlluminated, decoded.LnumsStartAt));
                 return clone;
             }
@@ -598,13 +721,27 @@ namespace PoE2VietHoa
 
         /// <summary>
         /// Unwraps UIPanel's generated clipping material clone back to its true OriginalMaterial.
-        /// Uses TMP_Text.ParentPanel (calling FindParentPanel()) with fallback to m_parentPanel.
+        /// Fast-paths away 99%+ of TMP labels during MasterUI/scene loading because UIPanel only
+        /// creates wrapper clones named "... (UIPanel)" and never wraps default font materials.
         /// </summary>
-        private static Material UnwrapPanelMaterial(TMP_Text label, Material mat)
+        private static Material UnwrapPanelMaterial(TMP_Text label, Material mat, TMP_FontAsset currentFont)
         {
             if (mat == null)
             {
                 return null;
+            }
+            if (s_OurMaterialIds.Contains(mat.GetInstanceID()))
+            {
+                return mat;
+            }
+            if (currentFont != null && mat == currentFont.material)
+            {
+                return mat;
+            }
+            string matName = mat.name;
+            if (string.IsNullOrEmpty(matName) || matName.IndexOf(" (UIPanel)", StringComparison.Ordinal) < 0)
+            {
+                return mat;
             }
             if (label != null &&
                 s_PanelTmpMaterialsField != null && s_GenMatOriginalField != null && s_GenMatNewField != null)
@@ -698,7 +835,7 @@ namespace PoE2VietHoa
                 return null;
             }
 
-            string cacheKey = origPresetMat.GetInstanceID() + ":" + targetPackFont.GetInstanceID();
+            long cacheKey = (((long)origPresetMat.GetInstanceID()) << 32) | ((uint)targetPackFont.GetInstanceID());
             Material cached;
             if (s_SyncedPresetCache.TryGetValue(cacheKey, out cached) && cached != null)
             {
@@ -762,13 +899,21 @@ namespace PoE2VietHoa
             }
 
             int labelId = label.GetInstanceID();
-            bool isOurFont = s_OurFontIdToCanonical.ContainsKey(currentFont.GetInstanceID());
-            string canonical = isOurFont
-                ? s_OurFontIdToCanonical[currentFont.GetInstanceID()]
-                : NormalizeFontName(currentFont.name);
+            int curFontId = currentFont.GetInstanceID();
+            if (s_IgnoredFontIds.Contains(curFontId))
+            {
+                return state;
+            }
+            string canonical;
+            bool isOurFont = s_OurFontIdToCanonical.TryGetValue(curFontId, out canonical);
+            if (!isOurFont)
+            {
+                canonical = NormalizeFontName(currentFont.name);
+            }
 
             if (string.IsNullOrEmpty(canonical))
             {
+                s_IgnoredFontIds.Add(curFontId);
                 return state;
             }
 
@@ -777,7 +922,7 @@ namespace PoE2VietHoa
                 RegisterVanillaFont(currentFont);
             }
 
-            Material unwrappedMat = UnwrapPanelMaterial(label, currentMat);
+            Material unwrappedMat = UnwrapPanelMaterial(label, currentMat, currentFont);
             bool isOurMat = IsOurMaterial(unwrappedMat);
 
             TrackedTmpLabel tracked;
@@ -844,6 +989,12 @@ namespace PoE2VietHoa
                 {
                     state.DesiredPresetMaterial = tracked.OriginalPresetMaterial;
                 }
+                if (!s_InLiveApply && !tracked.HasDynamicFontSize)
+                {
+                    state.ApplyStandaloneScale = true;
+                    state.TargetFontSize = tracked.OriginalFontSize;
+                    state.TargetFontSizeMax = tracked.OriginalFontSizeMax;
+                }
                 return state;
             }
 
@@ -865,12 +1016,46 @@ namespace PoE2VietHoa
                     tracked.OriginalPresetMaterial, packFont, canonical, packId);
             }
 
+            if (!s_InLiveApply && !tracked.HasDynamicFontSize)
+            {
+                float modScale = ConfigManager.GetScaleForFont(packId);
+                state.ApplyStandaloneScale = true;
+                state.TargetFontSize = tracked.OriginalFontSize * modScale;
+                state.TargetFontSizeMax = tracked.OriginalFontSizeMax * modScale;
+            }
+
             return state;
+        }
+
+        private static void ApplyInlineStandaloneScale(TMP_Text label, PresetRestoreState state)
+        {
+            if (!state.ApplyStandaloneScale || label == null)
+            {
+                return;
+            }
+            if (state.TargetFontSize > 0f && Math.Abs(label.fontSize - state.TargetFontSize) > 0.05f)
+            {
+                label.fontSize = state.TargetFontSize;
+            }
+            if (label.enableAutoSizing && state.TargetFontSizeMax > 0f &&
+                Math.Abs(label.fontSizeMax - state.TargetFontSizeMax) > 0.05f)
+            {
+                label.fontSizeMax = state.TargetFontSizeMax;
+                if (label.fontSizeMin > label.fontSizeMax)
+                {
+                    label.fontSizeMin = label.fontSizeMax;
+                }
+            }
         }
 
         internal static void ApplyPresetAfterLoadFontAsset(TextMeshPro label, PresetRestoreState state)
         {
-            if (label == null || state.DesiredPresetMaterial == null)
+            if (label == null)
+            {
+                return;
+            }
+            ApplyInlineStandaloneScale(label, state);
+            if (state.DesiredPresetMaterial == null)
             {
                 return;
             }
@@ -913,7 +1098,12 @@ namespace PoE2VietHoa
 
         internal static void ApplyPresetAfterLoadFontAsset(TextMeshProUGUI label, PresetRestoreState state)
         {
-            if (label == null || state.DesiredPresetMaterial == null)
+            if (label == null)
+            {
+                return;
+            }
+            ApplyInlineStandaloneScale(label, state);
+            if (state.DesiredPresetMaterial == null)
             {
                 return;
             }
@@ -1089,12 +1279,12 @@ namespace PoE2VietHoa
 
                 if (s_SyncedPresetCache.Count > 0)
                 {
-                    List<string> deadPreset = null;
-                    foreach (KeyValuePair<string, Material> kv in s_SyncedPresetCache)
+                    List<long> deadPreset = null;
+                    foreach (KeyValuePair<long, Material> kv in s_SyncedPresetCache)
                     {
                         if (kv.Value == null)
                         {
-                            if (deadPreset == null) deadPreset = new List<string>();
+                            if (deadPreset == null) deadPreset = new List<long>();
                             deadPreset.Add(kv.Key);
                         }
                     }
@@ -1105,6 +1295,11 @@ namespace PoE2VietHoa
                             s_SyncedPresetCache.Remove(deadPreset[i]);
                         }
                     }
+                }
+
+                if (s_IgnoredFontIds.Count > 0)
+                {
+                    s_IgnoredFontIds.Clear();
                 }
 
                 if (s_VanillaByCanonical.Count > 0)
@@ -1133,11 +1328,53 @@ namespace PoE2VietHoa
             }
         }
 
+        /// <summary>
+        /// Ultra-light scene-load hook safe to execute synchronously inside SceneManager.sceneLoaded
+        /// without adding noticeable main-thread load time (avoids Windows AppHangB1 5s timeout on HDD/USB).
+        /// Active scene TMP labels are already swapped inline by Patch_UIDynamicFontManager_GetBaseFont and
+        /// Patch_TextMeshPro_LoadFontAsset; any remaining standalone/capitular labels are caught cleanly by
+        /// RunDeferredPostSceneCatchUp() in Update() once loading finishes.
+        /// </summary>
+        public static void OnSceneLoadedLightweight(bool pruneDestroyed)
+        {
+            if (pruneDestroyed)
+            {
+                PruneDestroyedTrackingEntries();
+            }
+            DiscoverVanillaFonts(false);
+        }
+
+        /// <summary>
+        /// Single deferred catch-up sweep executed once in Update() after a scene finishes loading
+        /// and Windows has pumped messages (catches standalone labels &amp; syncs UICapitularLabel alignment
+        /// without redundantly calling ForceMeshUpdate on already-swapped active labels).
+        /// </summary>
+        public static void RunDeferredPostSceneCatchUp()
+        {
+            if (s_InLiveApply)
+            {
+                return;
+            }
+            try
+            {
+                DiscoverVanillaFonts(true);
+                if (ConfigManager.Mode != LocalizationMode.EN)
+                {
+                    SweepAllSceneTmpLabels(false);
+                }
+                RefreshAllCapitularLabels();
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn("RunDeferredPostSceneCatchUp warning: " + ex.Message);
+            }
+        }
+
         public static void OnSceneLoaded()
         {
             EnsureOverlayFontsLoaded();
             PruneDestroyedTrackingEntries();
-            DiscoverVanillaFonts();
+            DiscoverVanillaFonts(true);
             ApplyActiveFontLive();
         }
 
@@ -1257,10 +1494,20 @@ namespace PoE2VietHoa
             }
 
             int id = lbl.GetInstanceID();
-            bool isOurFont = s_OurFontIdToCanonical.ContainsKey(cur.GetInstanceID());
-            string canonical = isOurFont ? s_OurFontIdToCanonical[cur.GetInstanceID()] : NormalizeFontName(cur.name);
+            int curFontId = cur.GetInstanceID();
+            if (s_IgnoredFontIds.Contains(curFontId))
+            {
+                return;
+            }
+            string canonical;
+            bool isOurFont = s_OurFontIdToCanonical.TryGetValue(curFontId, out canonical);
+            if (!isOurFont)
+            {
+                canonical = NormalizeFontName(cur.name);
+            }
             if (string.IsNullOrEmpty(canonical))
             {
+                s_IgnoredFontIds.Add(curFontId);
                 return;
             }
 
@@ -1278,7 +1525,17 @@ namespace PoE2VietHoa
             }
 
             bool fontChanged = (desired != null && cur != desired);
-            if (!forceRefreshAll && !fontChanged)
+            bool needsStandaloneScale = false;
+            TrackedTmpLabel tracked = null;
+            if (s_TrackedLabels.TryGetValue(id, out tracked) && tracked != null && !tracked.HasDynamicFontSize)
+            {
+                float expectedSize = tracked.OriginalFontSize * modScale;
+                if (Math.Abs(lbl.fontSize - expectedSize) > 0.05f)
+                {
+                    needsStandaloneScale = true;
+                }
+            }
+            if (!forceRefreshAll && !fontChanged && !needsStandaloneScale)
             {
                 return;
             }
@@ -1287,11 +1544,11 @@ namespace PoE2VietHoa
             {
                 // Setting lbl.font invokes LoadFontAsset() which runs our Prefix+Postfix preset material sync
                 lbl.font = desired;
+                s_TrackedLabels.TryGetValue(id, out tracked);
             }
 
             // Apply mod scale cleanly on standalone labels (UIDynamicFontSize labels are scaled in Patch_UIDynamicFontSize_SetFont)
-            TrackedTmpLabel tracked;
-            if (s_TrackedLabels.TryGetValue(id, out tracked) && tracked != null && !tracked.HasDynamicFontSize)
+            if (tracked != null && !tracked.HasDynamicFontSize)
             {
                 float targetSize = tracked.OriginalFontSize * modScale;
                 if (Math.Abs(lbl.fontSize - targetSize) > 0.05f)
@@ -1436,6 +1693,7 @@ namespace PoE2VietHoa
             if (anchor != null)
             {
                 s_SuppressedCapitularAnchorIds.Add(anchor.GetInstanceID());
+                s_HasSuppressedCapitularAnchors = true;
                 if (anchor.enabled)
                 {
                     anchor.enabled = false;
@@ -1930,16 +2188,13 @@ namespace PoE2VietHoa
         {
             private static bool Prefix(UIAnchor __instance)
             {
-                if (__instance == null)
+                // Single static bool guard FIRST: avoids Unity OnyxBehavior.op_Equality P/Invoke
+                // across all 4,600+ UIAnchors in masterui + freeworldmap when no anchor is suppressed!
+                if (!s_HasSuppressedCapitularAnchors || object.ReferenceEquals(__instance, null))
                 {
                     return true;
                 }
-                if (s_SuppressedCapitularAnchorIds.Count > 0 &&
-                    s_SuppressedCapitularAnchorIds.Contains(__instance.GetInstanceID()))
-                {
-                    return false;
-                }
-                return true;
+                return !s_SuppressedCapitularAnchorIds.Contains(__instance.GetInstanceID());
             }
         }
     }

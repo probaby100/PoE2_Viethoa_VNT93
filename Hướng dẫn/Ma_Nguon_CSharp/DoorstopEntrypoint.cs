@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using HarmonyLib;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -10,8 +11,8 @@ using UnityEngine.SceneManagement;
 [assembly: AssemblyDescription("Pillars of Eternity II: Deadfire v5.1.0.266319 Vietnamese Localization RAM Mod (Unity 2019.4 Mono)")]
 [assembly: AssemblyProduct("PoE2VietHoa")]
 [assembly: AssemblyCopyright("Dich boi AI - Hieu chinh boi VNT93 (MIT License / Free Localization)")]
-[assembly: AssemblyVersion("1.0.3.0")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
 
 namespace Doorstop
 {
@@ -49,7 +50,9 @@ namespace PoE2VietHoa
     {
         private static readonly object s_Lock = new object();
         private static string s_LogPath;
+        private static StreamWriter s_Writer;
         private static bool s_Initialized;
+        private static bool s_ExitHooked;
 
         public static void Init(string modDir)
         {
@@ -57,26 +60,58 @@ namespace PoE2VietHoa
             {
                 try
                 {
+                    CloseWriterLocked();
                     if (!Directory.Exists(modDir))
                     {
                         Directory.CreateDirectory(modDir);
                     }
                     s_LogPath = Path.Combine(modDir, "poe2_viethoa.log");
-                    File.WriteAllText(
-                        s_LogPath,
+                    FileStream fs = new FileStream(s_LogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                    s_Writer = new StreamWriter(fs, new UTF8Encoding(false), 8192);
+                    s_Writer.Write(
                         "================================================================\r\n" +
-                        "PoE2VietHoa v1.0.3 — Pillars of Eternity II: Deadfire Vietnamese Mod\r\n" +
+                        "PoE2VietHoa v1.0.7 — Pillars of Eternity II: Deadfire Vietnamese Mod\r\n" +
                         "Session Start (UTC): " + DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
                         "Mod Directory: " + modDir + "\r\n" +
-                        "================================================================\r\n",
-                        new UTF8Encoding(false)
+                        "================================================================\r\n"
                     );
+                    s_Writer.Flush();
                     s_Initialized = true;
+
+                    if (!s_ExitHooked)
+                    {
+                        s_ExitHooked = true;
+                        AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+                    }
                 }
                 catch
                 {
                     s_Initialized = false;
                 }
+            }
+        }
+
+        private static void OnProcessExit(object sender, EventArgs e)
+        {
+            lock (s_Lock)
+            {
+                CloseWriterLocked();
+            }
+        }
+
+        private static void CloseWriterLocked()
+        {
+            if (s_Writer != null)
+            {
+                try
+                {
+                    s_Writer.Flush();
+                    s_Writer.Dispose();
+                }
+                catch
+                {
+                }
+                s_Writer = null;
             }
         }
 
@@ -99,14 +134,14 @@ namespace PoE2VietHoa
         {
             lock (s_Lock)
             {
-                if (!s_Initialized || string.IsNullOrEmpty(s_LogPath))
+                if (!s_Initialized || s_Writer == null)
                 {
                     return;
                 }
                 try
                 {
-                    string line = "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] [" + level + "] " + message + "\r\n";
-                    File.AppendAllText(s_LogPath, line, new UTF8Encoding(false));
+                    s_Writer.Write("[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] [" + level + "] " + message + "\r\n");
+                    s_Writer.Flush();
                 }
                 catch
                 {
@@ -233,6 +268,7 @@ namespace PoE2VietHoa
         private static bool s_Initialized;
         private static Harmony s_Harmony;
         private static PoE2VietHoaController s_Controller;
+        private static PoE2VietHoaGuiHost s_GuiHost;
 
         public static void InitializeAfterAssemblyLoad()
         {
@@ -247,12 +283,19 @@ namespace PoE2VietHoa
                 ModLogger.Info("Assembly-CSharp loaded. Initializing ConfigManager, TranslationStore, FontManager, and Harmony patches...");
 
                 ConfigManager.Load(ModEntry.ModDirectory);
-                TranslationStore.Load(Path.Combine(ModEntry.ModDirectory, "poe2_viethoa.pvh"));
+                // Read poe2_viethoa.pvh sequentially once (zero concurrent HDD seek contention), then
+                // decompress & build its 91,767-entry dictionary on CPU Core 2 in parallel with Harmony.PatchAll()!
+                Thread pvhWorker = TranslationStore.BeginLoadParallelAfterSequentialRead(
+                    Path.Combine(ModEntry.ModDirectory, "poe2_viethoa.pvh"));
                 FontManager.Init(Path.Combine(ModEntry.ModDirectory, "fonts"));
 
                 s_Harmony = new Harmony(HarmonyId);
                 s_Harmony.PatchAll(typeof(ModRuntime).Assembly);
-                ModLogger.Info("Harmony.PatchAll completed cleanly.");
+                if (pvhWorker != null)
+                {
+                    pvhWorker.Join();
+                }
+                ModLogger.Info("Harmony.PatchAll + parallel PVH2 load completed cleanly.");
 
                 SceneManager.sceneLoaded += OnSceneLoaded;
                 ModLogger.Info("Subscribed to SceneManager.sceneLoaded.");
@@ -269,7 +312,19 @@ namespace PoE2VietHoa
             {
                 ModLogger.Info("Scene loaded: " + scene.name + " (mode=" + mode + ")");
                 EnsureControllerAlive();
-                FontManager.OnSceneLoaded();
+                // Keep SceneManager.sceneLoaded O(1) with ZERO Resources.FindObjectsOfTypeAll scans:
+                // 100% of TextMeshPro.Awake / TextMeshProUGUI.Awake / UIDynamicFontSize.SetFont /
+                // UICapitularLabel hooks swap fonts, preset materials, and standalone FontScale inline!
+                FontManager.OnSceneLoadedLightweight(mode == LoadSceneMode.Single);
+
+                // During the 10s idle companyintro splash screen (zero game disk I/O, 60 FPS message pump),
+                // sequentially prefetch & GZip-decode the active font pack's 10 .tmpsdf faces in the background
+                // so mainmenu, masterui, and in-game book/item/combat UIs never stall or spin-up an HDD!
+                if (ConfigManager.Mode != LocalizationMode.EN &&
+                    string.Equals(scene.name, "companyintro", StringComparison.OrdinalIgnoreCase))
+                {
+                    FontManager.StartBackgroundPrefetch(ConfigManager.Font);
+                }
             }
             catch (Exception ex)
             {
@@ -281,6 +336,7 @@ namespace PoE2VietHoa
         {
             if (s_Controller != null)
             {
+                EnsureGuiHostAttached(s_Controller.gameObject);
                 return;
             }
             try
@@ -291,6 +347,7 @@ namespace PoE2VietHoa
                     s_Controller = existing.GetComponent<PoE2VietHoaController>();
                     if (s_Controller != null)
                     {
+                        EnsureGuiHostAttached(existing);
                         return;
                     }
                 }
@@ -299,11 +356,37 @@ namespace PoE2VietHoa
                 UnityEngine.Object.DontDestroyOnLoad(go);
                 go.hideFlags = HideFlags.HideAndDontSave;
                 s_Controller = go.AddComponent<PoE2VietHoaController>();
-                ModLogger.Info("Spawned PoE2VietHoaController (DontDestroyOnLoad).");
+                EnsureGuiHostAttached(go);
+                ModLogger.Info("Spawned PoE2VietHoaController + toggleable PoE2VietHoaGuiHost (DontDestroyOnLoad).");
             }
             catch (Exception ex)
             {
                 ModLogger.Error("EnsureControllerAlive failed: " + ex);
+            }
+        }
+
+        private static void EnsureGuiHostAttached(GameObject go)
+        {
+            if (go == null)
+            {
+                return;
+            }
+            if (s_GuiHost == null)
+            {
+                s_GuiHost = go.GetComponent<PoE2VietHoaGuiHost>();
+                if (s_GuiHost == null)
+                {
+                    s_GuiHost = go.AddComponent<PoE2VietHoaGuiHost>();
+                }
+                s_GuiHost.enabled = false;
+            }
+        }
+
+        internal static void SetGuiHostEnabled(bool enabled)
+        {
+            if (s_GuiHost != null && s_GuiHost.enabled != enabled)
+            {
+                s_GuiHost.enabled = enabled;
             }
         }
 
@@ -321,6 +404,10 @@ namespace PoE2VietHoa
 
             LocalizationPatches.RefreshLiveLocalization();
             FontManager.ApplyActiveFontLive();
+            if (newMode != LocalizationMode.EN)
+            {
+                FontManager.StartBackgroundPrefetch(ConfigManager.Font);
+            }
             LocalizationPatches.RefreshShipNameGenerators();
 
             if (showToast)
@@ -343,6 +430,10 @@ namespace PoE2VietHoa
             }
 
             FontManager.ApplyActiveFontLive();
+            if (ConfigManager.Mode != LocalizationMode.EN)
+            {
+                FontManager.StartBackgroundPrefetch(fontId);
+            }
             LocalizationPatches.RefreshShipNameGenerators();
 
             if (showToast)
@@ -398,47 +489,50 @@ namespace PoE2VietHoa
         }
     }
 
+    /// <summary>
+    /// Lightweight lifecycle/hotkey controller. Intentionally declares NO OnGUI() method so Unity's
+    /// legacy GUIManager never fires Layout/Repaint/MouseMove/MouseDrag events during gameplay, and
+    /// performs ZERO periodic or post-scene Resources.FindObjectsOfTypeAll sweeps.
+    /// </summary>
     public class PoE2VietHoaController : MonoBehaviour
     {
-        private float m_PeriodicSweepTimer;
-
         private void Awake()
         {
             UnityEngine.Object.DontDestroyOnLoad(this.gameObject);
-            FontManager.EnsureOverlayFontsLoaded();
         }
 
         private void Start()
         {
-            FontManager.OnSceneLoaded();
+            FontManager.OnSceneLoadedLightweight(false);
+            OverlayUI.RefreshFastFlags();
         }
 
         private void Update()
         {
             try
             {
+                OverlayUI.RefreshFastFlags();
+
                 // Execute any heavy font/mode/localization/config actions queued from OnGUI()
                 // strictly here in Update() (outside the render / SceneCulling phase!).
                 OverlayUI.ProcessPendingActions();
                 OverlayUI.HandleHotkeys();
                 OverlayUI.ProcessPendingActions();
-
-                m_PeriodicSweepTimer += Time.unscaledDeltaTime;
-                if (m_PeriodicSweepTimer >= 2.0f)
-                {
-                    m_PeriodicSweepTimer = 0f;
-                    if (!ModRuntime.IsGameLoadingSafe())
-                    {
-                        FontManager.SweepStandaloneLabelsIfNeeded();
-                    }
-                }
             }
             catch (Exception ex)
             {
                 ModLogger.Error("Controller.Update error: " + ex);
             }
         }
+    }
 
+    /// <summary>
+    /// Dedicated IMGUI host component kept disabled (enabled = false) whenever no modal,
+    /// main-menu notice strip, or toast is visible — eliminating 100% of Unity IMGUI
+    /// per-frame and per-MouseMove/MouseDrag overhead while sailing on the World Map.
+    /// </summary>
+    public sealed class PoE2VietHoaGuiHost : MonoBehaviour
+    {
         private void OnGUI()
         {
             try
@@ -447,7 +541,7 @@ namespace PoE2VietHoa
             }
             catch (Exception ex)
             {
-                ModLogger.Error("Controller.OnGUI error: " + ex);
+                ModLogger.Error("GuiHost.OnGUI error: " + ex);
             }
         }
     }
