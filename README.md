@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Phi%C3%AAn%20b%E1%BA%A3n-v5.1.0.266319.3-2ea44f?style=flat-square" alt="Phiên bản: v5.1.0.266319.3">
+  <img src="https://img.shields.io/badge/Phi%C3%AAn%20b%E1%BA%A3n-v5.1.0.266319.4-2ea44f?style=flat-square" alt="Phiên bản: v5.1.0.266319.4">
   <img src="https://img.shields.io/badge/T%C6%B0%C6%A1ng%20th%C3%ADch-v5.1.0.266319%20%2B%203%20DLC%20%2B%20TBM-0969da?style=flat-square" alt="Tương thích: v5.1.0.266319 + 3 DLC + TBM">
   <img src="https://img.shields.io/badge/%C4%90%E1%BB%99%20ph%E1%BB%A7-100%25%20%2892.228%20m%E1%BB%A5c%29-8250df?style=flat-square" alt="Độ phủ: 100% (92.228 mục)">
   <img src="https://img.shields.io/badge/An%20to%C3%A0n-0%20.exe%20%E2%80%A2%20Kh%C3%B4ng%20s%E1%BB%ADa%20t%E1%BB%87p%20g%E1%BB%91c-1f883d?style=flat-square" alt="An toàn: 0 .exe • Không sửa tệp gốc">
@@ -24,7 +24,7 @@
 | :--- | :--- |
 | **Tựa game & DLC hỗ trợ** | ***Pillars of Eternity II: Deadfire*** `v5.1.0.266319` — **Base Game** + **3 DLC lớn** (*Beast of Winter*, *Seeker, Slayer, Survivor*, *The Forgotten Sanctum*) + **9 gói phụ** + **Đánh Theo Lượt (*Turn-Based Mode*)** + **Credits** + **Bảng DLC & Tin tức Menu chính** |
 | **Độ phủ bản dịch** | **`92.228 / 92.228` mục (`100,00%`)** — `91.708` `.stringtable` + `461` tiêu đề *Credits* + `59` mục DLC/Tin tức |
-| **Chế độ & Xưng hô** | **`TIẾNG VIỆT 100`** • **`TIẾNG VIỆT 50`** • **`ENGLISH`** • **`8.508` cặp Nam/Nữ Watcher** (bảo toàn 100% lồng tiếng Anh) |
+| **Chế độ & Xưng hô** | **`TIẾNG VIỆT 100`** • **`TIẾNG VIỆT 50`** • **`ENGLISH`** • **`8.501` cặp Nam/Nữ Watcher** (bảo toàn 100% lồng tiếng Anh) |
 | **Phông chữ Tiếng Việt** | **`Espinosa Nova (Việt hóa)`** *(10 mặt phông TMP SDF 2048×2048 giữ đủ shader gốc & chữ hoa 2 màu `CapitularIV`)* & **`Be Vietnam Pro`** + kéo cỡ chữ `0.70x–1.30x` |
 | **Kiểm định 7/7 cổng QA** | `0` lỗi / `0` cảnh báo • `435/435` mục Glossary AutoLink không trùng • `0` cú nhảy xưng hô trên `154.379` cạnh hội thoại (cả 4 chế độ) |
 | **Cơ chế cài đặt** | UnityDoorstop v4.5.0 + Lib.Harmony • **0 tệp `.exe`** • 100% Offline • Tương thích song song thư mục `override/` • Không sửa tệp game gốc |
@@ -107,11 +107,18 @@ Vào thư mục chứa `PillarsOfEternityII.exe` và xóa:
 
 ---
 
-## 📜 Lịch sử cập nhật (`v1.0.1` → `v5.1.0.266319.3 / v1.0.9`)
+## 📜 Lịch sử cập nhật (`v1.0.1` → `v5.1.0.266319.4 / v1.1.0`)
 
 <details open>
-<summary>Bấm để xem chi tiết các bản cập nhật kỹ thuật và sửa lỗi (v1.0.1 – v5.1.0.266319.3 / v1.0.9)</summary>
+<summary>Bấm để xem chi tiết các bản cập nhật kỹ thuật và sửa lỗi (v1.0.1 – v5.1.0.266319.4 / v1.1.0)</summary>
 
+- **`v5.1.0.266319.4 / v1.1.0` (29/12/2026) — Kiểm toán xưng hô 16 lăng kính toàn bộ `92.228` mục (nối dữ liệu hệ thống game + đối chiếu `DE/RU/ZH/FR`):**
+  - Vá **`313` mục** trên **`88` shard** sau 64 phiên thẩm định độc lập `O(1)` (`0` lỗi / `0` cảnh báo kỹ thuật, `0` cú nhảy xưng hô trên `154.379` cạnh hội thoại ở cả 4 chế độ):
+    - **`227` mục `L1` + `5` mục thoại chiến đấu `L8`:** Xóa xung đột đại từ ngôi 1 / ngôi 2 nội dòng (`tôi / chúng tôi + ngươi / mày`, `ta + ngài / ông / bà / anh / cô`) để giữ nhất quán 100% mạch cảm xúc từng nhân vật.
+    - **`34` mục `L3`:** Tách rạch ròi `chúng ta` (gộp người nghe) thành `bọn ta / chúng tôi` khi ngữ cảnh loại trừ người nghe.
+    - **`23` mục `L16a`:** Chuẩn hóa ngôi thứ 2 số nhiều khi nói với cả nhóm/tập thể theo đồng thuận `DE + ZH`.
+    - **`12` mục `L15`:** Đồng bộ thứ bậc anh/chị/em theo canon Eora (`Nera` & `Larro Bardatto`, cùng chuỗi nhật ký nhiệm vụ *The Last Pilgrimage* trong DLC *Beast of Winter*).
+    - **`9` mục `L9 / L11` + `3` mục `L2 / L4 / L6`:** Chuẩn hóa giới tính ngôi 2 trong thoại NPC ↔ NPC, sửa rò rỉ 4 ô đại từ / UI / dòng lạc giọng và thu gọn các nhánh `FemaleText` thừa trong cảnh chỉ có NPC (**`8.501`** cặp Nam/Nữ Watcher chính xác).
 - **`v5.1.0.266319.3 / v1.0.9` (25/12/2026) — Hậu kiểm đồng âm UI đa ngôn ngữ & lọc xưng hô/số nhiều/giới tính qua gói tiếng Nga chính thức (`Vai A ➔ Tường lửa 0-Cyrillic ➔ Vai B`):**
   - **Đồng âm UI (đối chiếu `EN + RU + ZH + DE + FR` + xác minh IL `Assembly-CSharp.dll`):** Sửa `game/gui:4648` (`"Turn"` trong bảng thời lượng thao tác tàu `UIShipActionDurationGetter`) từ `"Lượt"` thành **`"Quay tàu"`** (`Bản 100`; giữ `"Turn"` ở `Bản 50`).
   - **Lọc xưng hô & ngữ dụng hội thoại (`925` ứng viên ➔ `42` phiếu qua tường lửa `0`-Cyrillic ➔ `42` bản sửa tinh chỉnh mù trên `29` shard):**
